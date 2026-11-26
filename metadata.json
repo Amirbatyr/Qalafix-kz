@@ -1,0 +1,6 @@
+{
+  "name": "QalaFix KZ",
+  "description": "AI-платформа для мониторинга, анализа и отслеживания городских проблем в Казахстане. Городские проблемы. Прозрачные решения.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
