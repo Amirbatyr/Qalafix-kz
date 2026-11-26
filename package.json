@@ -4,10 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "npm run build:server && node server.bundle.mjs",
-    "start": "npm run build:server && node server.bundle.mjs",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.bundle.mjs",
-    "qa": "npm run build && npm run build:server && node tests/qa.mjs",
+    "dev": "tsx server.ts",
+    "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

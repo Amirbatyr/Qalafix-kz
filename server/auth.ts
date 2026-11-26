@@ -3,19 +3,8 @@ import type { NextFunction, Request, Response } from 'express';
 import { db } from './db.ts';
 import type { UserProfile, UserRole } from '../src/types/qalafix.ts';
 
-let cachedSessionSecret: string | null = null;
-
-function sessionSecret(): string {
-  if (process.env.SESSION_SECRET?.trim()) return process.env.SESSION_SECRET.trim();
-  if (cachedSessionSecret) return cachedSessionSecret;
-  const generated = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, ?)')
-    .run('session_secret', generated);
-  const row = db.prepare('SELECT value FROM system_settings WHERE key = ?')
-    .get('session_secret') as { value: string };
-  cachedSessionSecret = row.value;
-  return cachedSessionSecret;
-}
+const SESSION_SECRET =
+  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 export interface AuthenticatedRequest extends Request {
   user?: UserProfile;
@@ -58,7 +47,7 @@ export function signSessionToken(user: UserProfile): string {
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto
-    .createHmac('sha256', sessionSecret())
+    .createHmac('sha256', SESSION_SECRET)
     .update(encoded)
     .digest('base64url');
   return `${encoded}.${sig}`;
@@ -71,7 +60,7 @@ export function verifySessionToken(token: string): TokenPayload | null {
   if (!encoded || !sig) return null;
 
   const expectedSig = crypto
-    .createHmac('sha256', sessionSecret())
+    .createHmac('sha256', SESSION_SECRET)
     .update(encoded)
     .digest('base64url');
 
@@ -159,7 +148,6 @@ export function requireAdmin(
 export function getAdminSetupState(): {
   configuredViaEnv: boolean;
   claimed: boolean;
-  claimEnabled: boolean;
 } {
   const envPass = process.env.ADMIN_PASSCODE?.trim();
   const row = db
@@ -168,7 +156,6 @@ export function getAdminSetupState(): {
   return {
     configuredViaEnv: Boolean(envPass),
     claimed: Boolean(row?.value),
-    claimEnabled: process.env.NODE_ENV !== 'production',
   };
 }
 

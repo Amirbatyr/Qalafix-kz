@@ -15,6 +15,13 @@ import type {
   NotificationItem,
 } from '../src/types/qalafix.ts';
 
+export const ALLOWED_FORUM_TOPICS: ForumTopicType[] = [
+  'complaint',
+  'discussion',
+  'proposal',
+  'question',
+];
+
 export const ALLOWED_CATEGORIES: IssueCategory[] = [
   'roads',
   'lighting',
@@ -623,17 +630,9 @@ export function getUserNotifications(userId: number): NotificationItem[] {
     }));
 }
 
-export const ALLOWED_FORUM_TOPICS: ForumTopicType[] = [
-  'complaint',
-  'discussion',
-  'proposal',
-  'question',
-];
-
 export interface ForumFilters {
   topic_type?: string;
   district?: string;
-  related_issue_id?: number;
   search?: string;
   sort?: 'latest' | 'popular' | 'discussed';
   viewerUserId?: number;
@@ -655,10 +654,6 @@ export function queryForumPosts(filters: ForumFilters = {}): ForumPost[] {
     conditions.push('fp.district = ?');
     params.push(filters.district);
   }
-  if (filters.related_issue_id && Number.isInteger(filters.related_issue_id)) {
-    conditions.push('fp.related_issue_id = ?');
-    params.push(filters.related_issue_id);
-  }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
@@ -669,10 +664,6 @@ export function queryForumPosts(filters: ForumFilters = {}): ForumPost[] {
         u.name as author_name,
         u.role as author_role,
         i.title as related_issue_title,
-        i.category as related_issue_category,
-        i.status as related_issue_status,
-        i.address as related_issue_address,
-        i.district as related_issue_district,
         (SELECT COUNT(*) FROM forum_likes fl WHERE fl.post_id = fp.id) as likes_count,
         (SELECT COUNT(*) FROM forum_replies fr WHERE fr.post_id = fp.id) as replies_count
       FROM forum_posts fp
@@ -699,10 +690,6 @@ export function queryForumPosts(filters: ForumFilters = {}): ForumPost[] {
     district: row.district,
     related_issue_id: row.related_issue_id ?? null,
     related_issue_title: row.related_issue_title ?? null,
-    related_issue_category: row.related_issue_category ?? null,
-    related_issue_status: row.related_issue_status ?? null,
-    related_issue_address: row.related_issue_address ?? null,
-    related_issue_district: row.related_issue_district ?? null,
     user_id: row.user_id,
     author_name: row.author_name,
     author_role: row.author_role,
@@ -749,10 +736,6 @@ export function getForumPostById(
         u.name as author_name,
         u.role as author_role,
         i.title as related_issue_title,
-        i.category as related_issue_category,
-        i.status as related_issue_status,
-        i.address as related_issue_address,
-        i.district as related_issue_district,
         (SELECT COUNT(*) FROM forum_likes fl WHERE fl.post_id = fp.id) as likes_count,
         (SELECT COUNT(*) FROM forum_replies fr WHERE fr.post_id = fp.id) as replies_count
       FROM forum_posts fp
@@ -791,10 +774,6 @@ export function getForumPostById(
     district: row.district,
     related_issue_id: row.related_issue_id ?? null,
     related_issue_title: row.related_issue_title ?? null,
-    related_issue_category: row.related_issue_category ?? null,
-    related_issue_status: row.related_issue_status ?? null,
-    related_issue_address: row.related_issue_address ?? null,
-    related_issue_district: row.related_issue_district ?? null,
     user_id: row.user_id,
     author_name: row.author_name,
     author_role: row.author_role,
@@ -807,18 +786,4 @@ export function getForumPostById(
     updated_at: row.updated_at,
     replies,
   };
-}
-
-export function getForumPostByIssueId(
-  issueId: number,
-  viewerUserId?: number
-): ForumPost | null {
-  const row = db
-    .prepare(
-      'SELECT id FROM forum_posts WHERE related_issue_id = ? ORDER BY pinned DESC, updated_at DESC LIMIT 1'
-    )
-    .get(issueId) as { id: number } | undefined;
-
-  if (!row) return null;
-  return getForumPostById(row.id, viewerUserId);
 }

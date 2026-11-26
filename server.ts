@@ -7,9 +7,6 @@ import { createServer as createViteServer } from 'vite';
 import 'dotenv/config';
 
 import { db, initDatabase } from './server/db.ts';
-import { businessRouter } from './server/business.ts';
-import { businessTaskRouter } from './server/businessTasks.ts';
-import { businessIntelligenceRouter } from './server/businessIntelligence.ts';
 import { seedDemoDataIfEmpty, seedForumIfEmpty } from './server/seed.ts';
 import {
   attachOptionalAuth,
@@ -32,7 +29,6 @@ import {
   computeAnalytics,
   findDuplicateCandidates,
   getForumPostById,
-  getForumPostByIssueId,
   getIssueById,
   getUserNotifications,
   matchIssuesForAssistant,
@@ -40,10 +36,13 @@ import {
   queryIssues,
 } from './server/queries.ts';
 import {
+  AiGeneratedPhotoError,
   AiNotConfiguredError,
+  AiUpstreamError,
   analyzeIssuePhoto,
   askCityAssistant,
   generateAnalyticsInsights,
+  verifyPhotoAuthenticity,
 } from './server/ai.ts';
 import type {
   ForumTopicType,
@@ -57,9 +56,7 @@ initDatabase();
 seedDemoDataIfEmpty();
 seedForumIfEmpty();
 
-const uploadsDir = process.env.QALAFIX_UPLOADS_PATH
-  ? path.resolve(process.env.QALAFIX_UPLOADS_PATH)
-  : path.resolve(process.cwd(), 'uploads');
+const uploadsDir = path.resolve(process.cwd(), 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
@@ -75,17 +72,9 @@ const ALLOWED_IMAGE_MIME: Record<string, string> = {
   'image/webp': '.webp',
 };
 
-function validImageBytes(file: Express.Multer.File): boolean {
-  const bytes = file.buffer;
-  if (file.mimetype === 'image/jpeg') return bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  if (file.mimetype === 'image/png') return bytes.length > 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  if (file.mimetype === 'image/webp') return bytes.length > 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
-  return false;
-}
-
 function saveUploadedImage(file: Express.Multer.File): string {
   const ext = ALLOWED_IMAGE_MIME[file.mimetype];
-  if (!ext || !validImageBytes(file)) {
+  if (!ext) {
     throw new Error('Поддерживаются только изображения JPEG, PNG или WebP.');
   }
   const filename = `${crypto.randomUUID()}${ext}`;
@@ -95,6 +84,30 @@ function saveUploadedImage(file: Express.Multer.File): string {
   }
   fs.writeFileSync(targetPath, file.buffer);
   return `/uploads/${filename}`;
+}
+
+async function assertAuthenticPhoto(
+  file: Express.Multer.File,
+  lang: Language = 'ru'
+) {
+  if (!ALLOWED_IMAGE_MIME[file.mimetype]) {
+    throw new Error('Поддерживаются только изображения JPEG, PNG или WebP.');
+  }
+  const base64 = file.buffer.toString('base64');
+  const authenticity = await verifyPhotoAuthenticity(
+    base64,
+    file.mimetype,
+    lang,
+    file.buffer
+  );
+  if (
+    !authenticity.isRealPhoto ||
+    authenticity.isAiGenerated ||
+    authenticity.authenticityVerdict !== 'authentic'
+  ) {
+    throw new AiGeneratedPhotoError(authenticity);
+  }
+  return authenticity;
 }
 
 const LOCAL_KAZAKHSTAN_STREETS = [
@@ -202,29 +215,6 @@ function inferAlmatyDistrict(lat: number, lng: number, displayName: string): str
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
-  const limitRequests = (max: number, windowMs: number) => {
-    const buckets = new Map<string, { count: number; expires: number }>();
-    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-      const now = Date.now();
-      const key = req.socket.remoteAddress || 'unknown';
-      let bucket = buckets.get(key);
-      if (!bucket || bucket.expires <= now) bucket = { count: 0, expires: now + windowMs };
-      if (bucket.count >= max) {
-        res.status(429).json({ error: 'Слишком много запросов. Попробуйте позже.' });
-        return;
-      }
-      bucket.count++;
-      buckets.set(key, bucket);
-      if (buckets.size > 5000) for (const [address, value] of buckets) if (value.expires <= now) buckets.delete(address);
-      next();
-    };
-  };
-  app.use('/api/auth/login', limitRequests(50, 5 * 60_000));
-  app.use('/api/auth/admin-login', limitRequests(15, 5 * 60_000));
-  app.use('/api/ai', limitRequests(30, 60_000));
-  app.use('/api/business', businessRouter);
-  app.use('/api/business', businessTaskRouter);
-  app.use('/api/business', businessIntelligenceRouter);
 
   app.use(
     '/uploads',
@@ -328,14 +318,6 @@ async function startServer() {
   });
 
   app.post('/api/auth/admin-claim', (req, res) => {
-    if (process.env.NODE_ENV === 'production') {
-      res.status(403).json({ error: 'Initial admin claim is disabled in production. Configure ADMIN_PASSCODE on the server.' });
-      return;
-    }
-    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress || '')) {
-      res.status(403).json({ error: 'Initial admin claim is available only from localhost.' });
-      return;
-    }
     const passcode = String(req.body?.passcode || '');
     const name = String(req.body?.name || 'Администратор QalaFix').trim();
     const email = String(req.body?.email || 'admin@qalafix.kz').trim().toLowerCase();
@@ -537,7 +519,7 @@ async function startServer() {
     '/api/issues',
     requireAuth,
     upload.single('photo'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const title = String(req.body?.title || '').trim();
       const description = String(req.body?.description || '').trim();
       const category = String(req.body?.category || '') as IssueCategory;
@@ -547,6 +529,7 @@ async function startServer() {
       const address = String(req.body?.address || '').trim();
       const latitude = Number(req.body?.latitude);
       const longitude = Number(req.body?.longitude);
+      const lang = (String(req.body?.lang || 'ru') as Language) || 'ru';
       const sourceType =
         req.body?.source_type === 'citizen_photo' ? 'citizen_photo' : 'citizen_map';
 
@@ -572,9 +555,36 @@ async function startServer() {
       let imageUrl: string | null = null;
       if (req.file) {
         try {
+          await assertAuthenticPhoto(req.file, lang);
           imageUrl = saveUploadedImage(req.file);
         } catch (err: any) {
-          res.status(400).json({ error: err.message });
+          if (err instanceof AiGeneratedPhotoError) {
+            res.status(422).json({
+              error: `AI-проверка отклонила фото: ${err.message}`,
+              code: 'AI_GENERATED_PHOTO_REJECTED',
+              authenticity: err.authenticity,
+            });
+            return;
+          }
+          if (err instanceof AiNotConfiguredError) {
+            res.status(503).json({
+              error: 'Для проверки подлинности фотографий требуется настроить GEMINI_API_KEY на сервере.',
+              code: 'GEMINI_API_KEY_MISSING',
+            });
+            return;
+          }
+          if (err instanceof AiUpstreamError) {
+            console.error('Gemini upstream error on /api/issues:', err.code, err.message);
+            res.status(err.statusCode).json({
+              error: err.message,
+              code: err.code,
+            });
+            return;
+          }
+          console.error('Photo verification error on /api/issues:', err);
+          res.status(502).json({
+            error: err?.message || 'Не удалось выполнить AI-проверку подлинности фото.',
+          });
           return;
         }
       }
@@ -743,9 +753,10 @@ async function startServer() {
     '/api/issues/:id/info',
     requireAuth,
     upload.single('photo'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const id = Number(req.params.id);
       const note = String(req.body?.note || '').trim();
+      const lang = (String(req.body?.lang || 'ru') as Language) || 'ru';
       const existing = getIssueById(id);
       if (!existing) {
         res.status(404).json({ error: 'Обращение не найдено.' });
@@ -759,9 +770,36 @@ async function startServer() {
       let imageUrl: string | null = null;
       if (req.file) {
         try {
+          await assertAuthenticPhoto(req.file, lang);
           imageUrl = saveUploadedImage(req.file);
         } catch (err: any) {
-          res.status(400).json({ error: err.message });
+          if (err instanceof AiGeneratedPhotoError) {
+            res.status(422).json({
+              error: `AI-проверка отклонила фото: ${err.message}`,
+              code: 'AI_GENERATED_PHOTO_REJECTED',
+              authenticity: err.authenticity,
+            });
+            return;
+          }
+          if (err instanceof AiNotConfiguredError) {
+            res.status(503).json({
+              error: 'Для проверки подлинности фотографий требуется настроить GEMINI_API_KEY на сервере.',
+              code: 'GEMINI_API_KEY_MISSING',
+            });
+            return;
+          }
+          if (err instanceof AiUpstreamError) {
+            console.error('Gemini upstream error on /api/issues/:id/info:', err.code, err.message);
+            res.status(err.statusCode).json({
+              error: err.message,
+              code: err.code,
+            });
+            return;
+          }
+          console.error('Photo verification error on /api/issues/:id/info:', err);
+          res.status(502).json({
+            error: err?.message || 'Не удалось выполнить AI-проверку подлинности фото.',
+          });
           return;
         }
       }
@@ -939,6 +977,171 @@ async function startServer() {
     res.json({ user: getUserById(targetId) });
   });
 
+  // --- COMMUNITY FORUM ROUTES ---
+  app.get('/api/forum', attachOptionalAuth, (req: AuthenticatedRequest, res) => {
+    const sortParam = String(req.query.sort || 'latest');
+    const sort =
+      sortParam === 'popular' || sortParam === 'discussed' ? sortParam : 'latest';
+
+    const posts = queryForumPosts({
+      topic_type: req.query.topic_type ? String(req.query.topic_type) : undefined,
+      district: req.query.district ? String(req.query.district) : undefined,
+      search: req.query.search ? String(req.query.search) : undefined,
+      sort,
+      viewerUserId: req.user?.id,
+    });
+
+    res.json({ posts });
+  });
+
+  app.get('/api/forum/:id', attachOptionalAuth, (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Некорректный ID обсуждения.' });
+      return;
+    }
+    const post = getForumPostById(id, req.user?.id);
+    if (!post) {
+      res.status(404).json({ error: 'Обсуждение не найдено.' });
+      return;
+    }
+    res.json({ post });
+  });
+
+  app.post('/api/forum', requireAuth, (req: AuthenticatedRequest, res) => {
+    const title = String(req.body?.title || '').trim();
+    const content = String(req.body?.content || '').trim();
+    const topicType = String(req.body?.topic_type || 'discussion') as ForumTopicType;
+    const district = String(req.body?.district || 'Весь Алматы').trim() || 'Весь Алматы';
+    const rawRelatedId = req.body?.related_issue_id;
+
+    if (title.length < 4 || title.length > 160) {
+      res.status(400).json({ error: 'Заголовок темы должен содержать от 4 до 160 символов.' });
+      return;
+    }
+    if (content.length < 10 || content.length > 4000) {
+      res.status(400).json({ error: 'Текст сообщения должен содержать от 10 до 4000 символов.' });
+      return;
+    }
+    if (!ALLOWED_FORUM_TOPICS.includes(topicType)) {
+      res.status(400).json({ error: 'Некорректный тип темы.' });
+      return;
+    }
+
+    let relatedIssueId: number | null = null;
+    if (rawRelatedId !== undefined && rawRelatedId !== null && rawRelatedId !== '') {
+      const parsedId = Number(rawRelatedId);
+      if (!Number.isInteger(parsedId) || parsedId <= 0) {
+        res.status(400).json({ error: 'Некорректная привязка к проблеме.' });
+        return;
+      }
+      const existingIssue = getIssueById(parsedId);
+      if (!existingIssue) {
+        res.status(404).json({ error: 'Указанная проблема на карте не найдена.' });
+        return;
+      }
+      relatedIssueId = parsedId;
+    }
+
+    const result = db
+      .prepare(
+        `INSERT INTO forum_posts (
+          title, content, topic_type, district, related_issue_id, user_id, demo_flag
+        ) VALUES (?, ?, ?, ?, ?, ?, 0)`
+      )
+      .run(
+        title,
+        content,
+        topicType,
+        district.slice(0, 80),
+        relatedIssueId,
+        req.user!.id
+      );
+
+    const created = getForumPostById(Number(result.lastInsertRowid), req.user!.id);
+    res.status(201).json({ post: created });
+  });
+
+  app.post('/api/forum/:id/replies', requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    const content = String(req.body?.content || '').trim();
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Некорректный ID обсуждения.' });
+      return;
+    }
+    if (content.length < 2 || content.length > 2000) {
+      res.status(400).json({ error: 'Ответ должен содержать от 2 до 2000 символов.' });
+      return;
+    }
+    const existing = getForumPostById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Обсуждение не найдено.' });
+      return;
+    }
+
+    db.transaction(() => {
+      db.prepare('INSERT INTO forum_replies (post_id, user_id, content) VALUES (?, ?, ?)').run(
+        id,
+        req.user!.id,
+        content
+      );
+      db.prepare("UPDATE forum_posts SET updated_at = datetime('now') WHERE id = ?").run(id);
+    })();
+
+    res.status(201).json({ post: getForumPostById(id, req.user!.id) });
+  });
+
+  app.post('/api/forum/:id/like', requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Некорректный ID обсуждения.' });
+      return;
+    }
+    const existing = getForumPostById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Обсуждение не найдено.' });
+      return;
+    }
+
+    const already = db
+      .prepare('SELECT id FROM forum_likes WHERE post_id = ? AND user_id = ?')
+      .get(id, req.user!.id);
+
+    if (already) {
+      db.prepare('DELETE FROM forum_likes WHERE post_id = ? AND user_id = ?').run(
+        id,
+        req.user!.id
+      );
+    } else {
+      db.prepare('INSERT INTO forum_likes (post_id, user_id) VALUES (?, ?)').run(
+        id,
+        req.user!.id
+      );
+    }
+
+    res.json({ post: getForumPostById(id, req.user!.id) });
+  });
+
+  app.delete('/api/forum/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Некорректный ID обсуждения.' });
+      return;
+    }
+    const existing = getForumPostById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Обсуждение не найдено.' });
+      return;
+    }
+    if (existing.user_id !== req.user!.id && req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Удалить тему может только автор или администратор.' });
+      return;
+    }
+
+    db.prepare('DELETE FROM forum_posts WHERE id = ?').run(id);
+    res.json({ ok: true });
+  });
+
   // --- ANALYTICS ---
   app.get('/api/analytics', (req, res) => {
     const overview = computeAnalytics({
@@ -954,14 +1157,14 @@ async function startServer() {
 
   // --- AI ROUTES (Server-side Gemini Proxy) ---
   app.post(
-    '/api/ai/analyze-photo',
+    '/api/ai/verify-photo',
     upload.single('photo'),
     async (req, res) => {
       if (!req.file) {
-        res.status(400).json({ error: 'Загрузите фотографию для AI-анализа.' });
+        res.status(400).json({ error: 'Загрузите фотографию для проверки подлинности.' });
         return;
       }
-      if (!validImageBytes(req.file)) {
+      if (!ALLOWED_IMAGE_MIME[req.file.mimetype]) {
         res.status(400).json({ error: 'Допустимы форматы JPEG, PNG или WebP.' });
         return;
       }
@@ -969,14 +1172,96 @@ async function startServer() {
 
       try {
         const base64 = req.file.buffer.toString('base64');
-        const analysis = await analyzeIssuePhoto(base64, req.file.mimetype, lang);
-        res.json({ analysis });
+        const authenticity = await verifyPhotoAuthenticity(
+          base64,
+          req.file.mimetype,
+          lang,
+          req.file.buffer
+        );
+        if (
+          !authenticity.isRealPhoto ||
+          authenticity.isAiGenerated ||
+          authenticity.authenticityVerdict !== 'authentic'
+        ) {
+          res.status(422).json({
+            error: 'AI_GENERATED_PHOTO_REJECTED',
+            message: authenticity.reason || 'Фото отклонено: обнаружены признаки генерации ИИ.',
+            authenticity,
+          });
+          return;
+        }
+        res.json({ authenticity });
       } catch (err: any) {
         if (err instanceof AiNotConfiguredError) {
           res.status(503).json({
             error: 'GEMINI_API_KEY_MISSING',
             message:
+              'Для проверки подлинности фотографий необходимо добавить GEMINI_API_KEY в настройки секретов сервера (Settings > Secrets).',
+          });
+          return;
+        }
+        if (err instanceof AiUpstreamError) {
+          console.error('Gemini photo authenticity upstream error:', err.code, err.message);
+          res.status(err.statusCode).json({
+            error: err.code,
+            message: err.message,
+          });
+          return;
+        }
+        console.error('Gemini photo authenticity error:', err);
+        res.status(500).json({
+          error: 'AI_ERROR',
+          message: 'Не удалось проверить подлинность фотографии через AI.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/ai/analyze-photo',
+    upload.single('photo'),
+    async (req, res) => {
+      if (!req.file) {
+        res.status(400).json({ error: 'Загрузите фотографию для AI-анализа.' });
+        return;
+      }
+      if (!ALLOWED_IMAGE_MIME[req.file.mimetype]) {
+        res.status(400).json({ error: 'Допустимы форматы JPEG, PNG или WebP.' });
+        return;
+      }
+      const lang = (String(req.body?.lang || 'ru') as Language) || 'ru';
+
+      try {
+        const base64 = req.file.buffer.toString('base64');
+        const analysis = await analyzeIssuePhoto(
+          base64,
+          req.file.mimetype,
+          lang,
+          req.file.buffer
+        );
+        res.json({ analysis });
+      } catch (err: any) {
+        if (err instanceof AiGeneratedPhotoError) {
+          res.status(422).json({
+            error: 'AI_GENERATED_PHOTO_REJECTED',
+            message: err.message,
+            authenticity: err.authenticity,
+          });
+          return;
+        }
+        if (err instanceof AiNotConfiguredError) {
+          res.status(503).json({
+            error: 'GEMINI_API_KEY_MISSING',
+            message:
               'Для работы AI-анализа фотографий необходимо добавить GEMINI_API_KEY в настройки секретов сервера (Settings > Secrets).',
+          });
+          return;
+        }
+        if (err instanceof AiUpstreamError) {
+          console.error('Gemini Vision upstream error:', err.code, err.message);
+          res.status(err.statusCode).json({
+            error: err.code,
+            message: err.message,
           });
           return;
         }
@@ -1010,6 +1295,14 @@ async function startServer() {
           error: 'GEMINI_API_KEY_MISSING',
           message:
             'Для генерации AI-аналитики требуется настроить GEMINI_API_KEY на сервере.',
+        });
+        return;
+      }
+      if (err instanceof AiUpstreamError) {
+        console.error('Gemini Analytics upstream error:', err.code, err.message);
+        res.status(err.statusCode).json({
+          error: err.code,
+          message: err.message,
         });
         return;
       }
@@ -1056,208 +1349,20 @@ async function startServer() {
         });
         return;
       }
+      if (err instanceof AiUpstreamError) {
+        console.error('Gemini Assistant upstream error:', err.code, err.message);
+        res.status(err.statusCode).json({
+          error: err.code,
+          message: err.message,
+        });
+        return;
+      }
       console.error('Gemini Assistant error:', err);
       res.status(500).json({
         error: 'AI_ERROR',
         message: 'Не удалось получить ответ от AI-помощника.',
       });
     }
-  });
-
-  // --- FORUM ROUTES ---
-  app.get('/api/forum', attachOptionalAuth, (req: AuthenticatedRequest, res) => {
-    const sortParam = String(req.query.sort || 'latest');
-    const sort =
-      sortParam === 'popular' || sortParam === 'discussed' ? sortParam : 'latest';
-    const relatedIssueId = req.query.related_issue_id
-      ? Number(req.query.related_issue_id)
-      : undefined;
-
-    const posts = queryForumPosts({
-      topic_type: req.query.topic_type ? String(req.query.topic_type) : undefined,
-      district: req.query.district ? String(req.query.district) : undefined,
-      related_issue_id: Number.isInteger(relatedIssueId) ? relatedIssueId : undefined,
-      search: req.query.search ? String(req.query.search) : undefined,
-      sort,
-      viewerUserId: req.user?.id,
-    });
-
-    res.json({ posts });
-  });
-
-  app.get('/api/forum/:id', attachOptionalAuth, (req: AuthenticatedRequest, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      res.status(400).json({ error: 'Некорректный ID обсуждения.' });
-      return;
-    }
-    const post = getForumPostById(id, req.user?.id);
-    if (!post) {
-      res.status(404).json({ error: 'Обсуждение не найдено.' });
-      return;
-    }
-    res.json({ post });
-  });
-
-  app.get('/api/issues/:id/forum', attachOptionalAuth, (req: AuthenticatedRequest, res) => {
-    const issueId = Number(req.params.id);
-    if (!Number.isInteger(issueId) || issueId <= 0) {
-      res.status(400).json({ error: 'Некорректный ID обращения.' });
-      return;
-    }
-    const post = getForumPostByIssueId(issueId, req.user?.id);
-    res.json({ post: post || null });
-  });
-
-  app.post('/api/forum', requireAuth, (req: AuthenticatedRequest, res) => {
-    const title = String(req.body?.title || '').trim();
-    const content = String(req.body?.content || '').trim();
-    const topicType = String(req.body?.topic_type || 'discussion') as ForumTopicType;
-    const district = String(req.body?.district || 'Весь Алматы').trim() || 'Весь Алматы';
-    const rawRelatedId = req.body?.related_issue_id;
-
-    if (title.length < 4 || title.length > 160) {
-      res.status(400).json({ error: 'Заголовок темы должен содержать от 4 до 160 символов.' });
-      return;
-    }
-    if (content.length < 10 || content.length > 4000) {
-      res.status(400).json({ error: 'Текст сообщения должен содержать от 10 до 4000 символов.' });
-      return;
-    }
-    if (!ALLOWED_FORUM_TOPICS.includes(topicType)) {
-      res.status(400).json({ error: 'Некорректный тип темы.' });
-      return;
-    }
-
-    let relatedIssueId: number | null = null;
-    if (rawRelatedId !== undefined && rawRelatedId !== null && rawRelatedId !== '') {
-      const num = Number(rawRelatedId);
-      if (Number.isInteger(num) && num > 0) {
-        const issueExists = db.prepare('SELECT id FROM issues WHERE id = ?').get(num);
-        if (issueExists) {
-          relatedIssueId = num;
-        }
-      }
-    }
-
-    const result = db
-      .prepare(
-        `INSERT INTO forum_posts (
-          title, content, topic_type, district, related_issue_id, user_id, demo_flag, pinned
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, 0)`
-      )
-      .run(title, content, topicType, district, relatedIssueId, req.user!.id);
-
-    const postId = Number(result.lastInsertRowid);
-    const post = getForumPostById(postId, req.user!.id);
-    res.status(201).json({ post });
-  });
-
-  app.post('/api/forum/:id/replies', requireAuth, (req: AuthenticatedRequest, res) => {
-    const id = Number(req.params.id);
-    const content = String(req.body?.content || '').trim();
-    if (!Number.isInteger(id) || id <= 0) {
-      res.status(400).json({ error: 'Некорректный ID обсуждения.' });
-      return;
-    }
-    if (content.length < 2 || content.length > 2000) {
-      res.status(400).json({ error: 'Сообщение должно содержать от 2 до 2000 символов.' });
-      return;
-    }
-    const existing = getForumPostById(id);
-    if (!existing) {
-      res.status(404).json({ error: 'Обсуждение не найдено.' });
-      return;
-    }
-
-    db.transaction(() => {
-      db.prepare('INSERT INTO forum_replies (post_id, user_id, content) VALUES (?, ?, ?)').run(
-        id,
-        req.user!.id,
-        content
-      );
-      db.prepare("UPDATE forum_posts SET updated_at = datetime('now') WHERE id = ?").run(id);
-
-      // Notify post author if not the same user and post is linked to an issue
-      if (existing.user_id !== req.user!.id && existing.related_issue_id) {
-        db.prepare(
-          'INSERT INTO notifications (user_id, issue_id, text) VALUES (?, ?, ?)'
-        ).run(
-          existing.user_id,
-          existing.related_issue_id,
-          `Новый ответ в теме «${existing.title}» от ${req.user!.name}`
-        );
-      }
-    })();
-
-    const updated = getForumPostById(id, req.user!.id);
-    res.status(201).json({ post: updated });
-  });
-
-  app.post('/api/forum/:id/like', requireAuth, (req: AuthenticatedRequest, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      res.status(400).json({ error: 'Некорректный ID обсуждения.' });
-      return;
-    }
-    const existing = getForumPostById(id);
-    if (!existing) {
-      res.status(404).json({ error: 'Обсуждение не найдено.' });
-      return;
-    }
-
-    const already = db
-      .prepare('SELECT id FROM forum_likes WHERE post_id = ? AND user_id = ?')
-      .get(id, req.user!.id);
-
-    if (already) {
-      db.prepare('DELETE FROM forum_likes WHERE post_id = ? AND user_id = ?').run(
-        id,
-        req.user!.id
-      );
-    } else {
-      db.prepare('INSERT INTO forum_likes (post_id, user_id) VALUES (?, ?)').run(
-        id,
-        req.user!.id
-      );
-    }
-
-    const updated = getForumPostById(id, req.user!.id);
-    res.json({ post: updated });
-  });
-
-  app.delete('/api/forum/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      res.status(400).json({ error: 'Некорректный ID обсуждения.' });
-      return;
-    }
-    const existing = getForumPostById(id);
-    if (!existing) {
-      res.status(404).json({ error: 'Обсуждение не найдено.' });
-      return;
-    }
-    if (existing.user_id !== req.user!.id && req.user!.role !== 'admin') {
-      res.status(403).json({ error: 'Удалить тему может только автор или администратор.' });
-      return;
-    }
-
-    db.prepare('DELETE FROM forum_posts WHERE id = ?').run(id);
-    res.json({ ok: true });
-  });
-
-  app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    if (error instanceof multer.MulterError) {
-      res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: error.code === 'LIMIT_FILE_SIZE' ? 'Максимальный размер изображения — 8 МБ.' : 'Некорректная загрузка файла.' });
-      return;
-    }
-    const requestError = error as { status?: number };
-    if (requestError?.status === 400 || requestError?.status === 413) {
-      res.status(requestError.status).json({ error: requestError.status === 413 ? 'Запрос слишком большой.' : 'Некорректный формат запроса.' });
-      return;
-    }
-    console.error('Request error:', error instanceof Error ? error.message : 'Unknown error');
-    res.status(500).json({ error: 'Не удалось обработать запрос.' });
   });
 
   // Vite middleware in dev, static dist in production
